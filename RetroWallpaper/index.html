@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+  body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    /* Ваша картинка на фоне */
+    background: url('bg.jpg') no-repeat center center;
+    background-size: cover;
+  }
+  /* Слой с движущимися горизонтальными полосами */
+  .scanlines {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+    /* Чередование прозрачных и полупрозрачных темных полос */
+    background: repeating-linear-gradient(
+      to bottom,
+      rgba(0, 0, 0, 0) 0px,
+      rgba(0, 0, 0, 0) 3px,
+      rgba(0, 0, 0, 0.25) 3px,
+      rgba(0, 0, 0, 0.25) 6px
+    );
+    animation: scrollLines 0.4s linear infinite;
+  }
+  /* Бесшовное движение вниз */
+  @keyframes scrollLines {
+    0% {
+      background-position: 0 0;
+    }
+    100% {
+      background-position: 0 6px;
+    }
+  }
+</style>
+</head>
+<body>
+  <div class="scanlines"></div>
+</body>
+</html>

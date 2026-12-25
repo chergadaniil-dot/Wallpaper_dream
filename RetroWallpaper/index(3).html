@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+  body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: url('bg.jpg') no-repeat center center;
+    background-size: cover;
+  }
+  canvas {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+
+<script>
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+
+  // --- НАСТРОЙКИ ЭФФЕКТА ---
+  const LINE_GAP = 6;          // Расстояние между полосами (пикселей)
+  const LINE_THICKNESS = 2.5;  // Толщина темной полосы
+  const LINE_OPACITY = 0.25;   // Прозрачность полос
+  const SCROLL_SPEED = 0.25;   // Скорость движения вниз
+  
+  const REPEL_RADIUS = 55;     // Компактный радиус вокруг курсора
+  const REPEL_STRENGTH = 14;   // Сила раздвигания полос
+  const SMOOTHING = 0.14;      // Плавность реакции на движение мыши
+  
+  const TRAIL_LENGTH = 26;     // Длина следа (количество точек в хвосте)
+  const TRAIL_DECAY = 0.92;    // Скорость затухания следа (чем ближе к 1, тем дольше держится)
+  // -------------------------
+
+  let width, height;
+  let scrollOffset = 0;
+
+  let mouse = { x: -1000, y: -1000, active: false };
+  let smoothMouse = { x: -1000, y: -1000 };
+  let currentPower = 0;
+  let trail = []; // Массив для хранения точек следа
+
+  function resize() {
+    width = canvas.width = window.innerWidth;
+    height = canvas.height = window.innerHeight;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  window.addEventListener('mousemove', (e) => {
+    if (!mouse.active) {
+      // Чтобы след не тянулся из-за края экрана при первом входе мыши
+      smoothMouse.x = e.clientX;
+      smoothMouse.y = e.clientY;
+    }
+    mouse.x = e.clientX;
+    mouse.y = e.clientY;
+    mouse.active = true;
+  });
+
+  window.addEventListener('mouseout', () => {
+    mouse.active = false;
+  });
+
+  function draw() {
+    ctx.clearRect(0, 0, width, height);
+
+    smoothMouse.x += (mouse.x - smoothMouse.x) * SMOOTHING;
+    smoothMouse.y += (mouse.y - smoothMouse.y) * SMOOTHING;
+
+    const targetPower = mouse.active ? 1 : 0;
+    currentPower += (targetPower - currentPower) * 0.08;
+
+    // Обновляем точки следа: ослабляем старые и добавляем текущую
+    for (let i = trail.length - 1; i >= 0; i--) {
+      trail[i].power *= TRAIL_DECAY;
+      if (trail[i].power < 0.02) {
+        trail.splice(i, 1);
+      }
+    }
+
+    if (currentPower > 0.02) {
+      // Добавляем новую точку, только если курсор сдвинулся или стоит на месте
+      const last = trail[trail.length - 1];
+      if (!last || Math.hypot(smoothMouse.x - last.x, smoothMouse.y - last.y) > 2) {
+        trail.push({
+          x: smoothMouse.x,
+          y: smoothMouse.y,
+          power: currentPower
+        });
+        if (trail.length > TRAIL_LENGTH) {
+          trail.shift();
+        }
+      }
+    }
+
+    scrollOffset = (scrollOffset + SCROLL_SPEED) % LINE_GAP;
+
+    ctx.strokeStyle = `rgba(0, 0, 0, ${LINE_OPACITY})`;
+    ctx.lineWidth = LINE_THICKNESS;
+    ctx.lineJoin = 'round';
+
+    const stepX = 4;
+    const sigma = REPEL_RADIUS * 0.45;
+    const maxInfluence = REPEL_RADIUS * 1.5;
+
+    // Определяем общую вертикальную зону, где есть активный след (для экономии ресурсов)
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < trail.length; i++) {
+      if (trail[i].y - maxInfluence < minY) minY = trail[i].y - maxInfluence;
+      if (trail[i].y + maxInfluence > maxY) maxY = trail[i].y + maxInfluence;
+    }
+
+    for (let baseY = scrollOffset - LINE_GAP * 8; baseY < height + LINE_GAP * 8; baseY += LINE_GAP) {
+      ctx.beginPath();
+
+      // Если полоса вне зоны всего следа — рисуем прямую линию
+      if (trail.length === 0 || baseY < minY || baseY > maxY) {
+        ctx.moveTo(0, baseY);
+        ctx.lineTo(width, baseY);
+      } else {
+        // Фильтруем только те точки следа, которые достают до текущей полосы
+        const activeNodes = [];
+        for (let i = 0; i < trail.length; i++) {
+          const dy = baseY - trail[i].y;
+          if (Math.abs(dy) <= maxInfluence) {
+            const verticalPush = (dy / sigma) * Math.exp(-(dy * dy) / (2 * sigma * sigma));
+            // Делаем хвост следа плавно сужающимся
+            const ageScale = (i + 1) / trail.length;
+            activeNodes.push({
+              x: trail[i].x,
+              push: verticalPush * trail[i].power * (0.4 + 0.6 * ageScale),
+              sigma: sigma * (0.6 + 0.4 * ageScale)
+            });
+          }
+        }
+
+        if (activeNodes.length === 0) {
+          ctx.moveTo(0, baseY);
+          ctx.lineTo(width, baseY);
+        } else {
+          for (let x = 0; x <= width + stepX; x += stepX) {
+            let totalOffsetY = 0;
+
+            // Суммируем мягкое влияние точек следа, ограничивая максимальный прогиб
+            for (let j = 0; j < activeNodes.length; j++) {
+              const node = activeNodes[j];
+              const dx = x - node.x;
+              if (Math.abs(dx) <= maxInfluence) {
+                const horizontalBell = Math.exp(-(dx * dx) / (2 * node.sigma * node.sigma));
+                totalOffsetY += node.push * horizontalBell;
+              }
+            }
+
+            // Мягкое ограничение (tanh), чтобы при медленном движении полосы не слипались в кучу
+            const clampedOffset = Math.tanh(totalOffsetY * 0.7) * REPEL_STRENGTH * 1.4;
+
+            if (x === 0) {
+              ctx.moveTo(x, baseY + clampedOffset);
+            } else {
+              ctx.lineTo(x, baseY + clampedOffset);
+            }
+          }
+        }
+      }
+      ctx.stroke();
+    }
+
+    requestAnimationFrame(draw);
+  }
+
+  draw();
+</script>
+</body>
+</html>
