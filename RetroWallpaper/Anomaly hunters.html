@@ -1,0 +1,339 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+  body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: #000;
+  }
+  canvas {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+
+<script>
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+
+  // --- НАСТРОЙКИ ПОЛОС И МЫШИ ---
+  const BG_IMAGE_SRC = 'bg.jpg'; // Имя файла с картинкой
+  const LINE_GAP = 6;            // Расстояние между полосами
+  const LINE_THICKNESS = 2.5;    // Толщина полос
+  const LINE_OPACITY = 0.25;     // Прозрачность полос
+  const SCROLL_SPEED = 0.25;     // Скорость движения вниз
+  
+  const REPEL_RADIUS = 38;       // Уменьшенная область вокруг курсора
+  const REPEL_STRENGTH = 10;     // Пропорциональная сила изгиба у курсора
+  const SMOOTHING = 0.12;        // Плавность мыши
+  const TRAIL_LENGTH = 45;       // Длина следа
+  const TRAIL_DECAY = 0.955;     // Затухание следа
+  const VIBRATION_AMP = 0.45;    // Дрожь струн в хвосте
+  const VIBRATION_FREQ = 0.45;   // Частота вибрации
+
+  // --- НАСТРОЙКИ АНОМАЛИЙ ---
+  const MAX_ANOMALIES = 2;       // Максимум аномалий на экране одновременно
+  const SPAWN_MIN_SEC = 4;       // Минимальная пауза между появлением (сек)
+  const SPAWN_MAX_SEC = 9;       // Максимальная пауза между появлением (сек)
+  const ANOMALY_MIN_RADIUS = 75; // Минимальный размер аномалии
+  const ANOMALY_MAX_RADIUS = 150;// Максимальный размер аномалии
+  const ANOMALY_STRENGTH = 34;   // Сила искажения фона и линий
+  // --------------------------
+
+  let width, height;
+  let scrollOffset = 0;
+  let bgLoaded = false;
+
+  const bgImg = new Image();
+  bgImg.src = BG_IMAGE_SRC;
+  bgImg.onload = () => { bgLoaded = true; };
+
+  let mouse = { x: -1000, y: -1000, active: false };
+  let smoothMouse = { x: -1000, y: -1000 };
+  let currentPower = 0;
+  let trail = [];
+
+  let anomalies = [];
+  let nextSpawnTimer = 120;
+
+  function resize() {
+    width = canvas.width = window.innerWidth;
+    height = canvas.height = window.innerHeight;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  window.addEventListener('mousemove', (e) => {
+    if (!mouse.active) {
+      smoothMouse.x = e.clientX;
+      smoothMouse.y = e.clientY;
+    }
+    mouse.x = e.clientX;
+    mouse.y = e.clientY;
+    mouse.active = true;
+  });
+
+  window.addEventListener('mouseout', () => {
+    mouse.active = false;
+  });
+  function spawnAnomaly() {
+    const isMoving = Math.random() < 0.55;
+    const type = Math.random() < 0.5 ? -1 : 1;
+    const radius = ANOMALY_MIN_RADIUS + Math.random() * (ANOMALY_MAX_RADIUS - ANOMALY_MIN_RADIUS);
+    const maxLife = 200 + Math.floor(Math.random() * 180);
+    const angle = Math.random() * Math.PI * 2;
+    const speed = isMoving ? (0.35 + Math.random() * 0.75) : 0;
+
+    anomalies.push({
+      x: radius + Math.random() * (width - radius * 2),
+      y: radius + Math.random() * (height - radius * 2),
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      radius: radius,
+      type: type,
+      strength: ANOMALY_STRENGTH * (0.75 + Math.random() * 0.5),
+      life: 0,
+      maxLife: maxLife,
+      power: 0,
+      pulseOffset: Math.random() * Math.PI * 2
+    });
+  }
+
+  function drawDistortedBackground() {
+    if (!bgLoaded) return;
+
+    const imgRatio = bgImg.width / bgImg.height;
+    const winRatio = width / height;
+    let drawW, drawH, offsetX, offsetY;
+
+    if (winRatio > imgRatio) {
+      drawW = width;
+      drawH = width / imgRatio;
+      offsetX = 0;
+      offsetY = (height - drawH) / 2;
+    } else {
+      drawH = height;
+      drawW = height * imgRatio;
+      offsetX = (width - drawW) / 2;
+      offsetY = 0;
+    }
+
+    ctx.drawImage(bgImg, offsetX, offsetY, drawW, drawH);
+
+    for (let i = 0; i < anomalies.length; i++) {
+      const a = anomalies[i];
+      if (a.power <= 0.01) continue;
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(a.x, a.y, a.radius, 0, Math.PI * 2);
+      ctx.clip();
+
+      const rings = 14;
+      for (let r = rings; r >= 1; r--) {
+        const t = r / rings;
+        const ringRadius = a.radius * t;
+        const falloff = Math.cos(t * (Math.PI / 2));
+        const zoom = 1 + (a.type * 0.38 * falloff * a.power);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(a.x, a.y, ringRadius, 0, Math.PI * 2);
+        ctx.clip();
+
+        ctx.translate(a.x, a.y);
+        ctx.scale(zoom, zoom);
+        ctx.translate(-a.x, -a.y);
+
+        ctx.drawImage(bgImg, offsetX, offsetY, drawW, drawH);
+        ctx.restore();
+      }
+
+      const grad = ctx.createRadialGradient(a.x, a.y, a.radius * 0.1, a.x, a.y, a.radius);
+      if (a.type < 0) {
+        grad.addColorStop(0, `rgba(0, 0, 0, ${0.28 * a.power})`);
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      } else {
+        grad.addColorStop(0, `rgba(180, 220, 255, ${0.08 * a.power})`);
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      }
+      ctx.fillStyle = grad;
+      ctx.fillRect(a.x - a.radius, a.y - a.radius, a.radius * 2, a.radius * 2);
+
+      ctx.restore();
+    }
+  }
+  function draw() {
+    ctx.clearRect(0, 0, width, height);
+
+    nextSpawnTimer--;
+    if (nextSpawnTimer <= 0 && anomalies.length < MAX_ANOMALIES) {
+      spawnAnomaly();
+      const delaySec = SPAWN_MIN_SEC + Math.random() * (SPAWN_MAX_SEC - SPAWN_MIN_SEC);
+      nextSpawnTimer = Math.floor(delaySec * 60);
+    }
+
+    for (let i = anomalies.length - 1; i >= 0; i--) {
+      const a = anomalies[i];
+      a.life++;
+      a.x += a.vx;
+      a.y += a.vy;
+
+      if (a.x < a.radius) { a.x = a.radius; a.vx *= -1; }
+      if (a.x > width - a.radius) { a.x = width - a.radius; a.vx *= -1; }
+      if (a.y < a.radius) { a.y = a.radius; a.vy *= -1; }
+      if (a.y > height - a.radius) { a.y = height - a.radius; a.vy *= -1; }
+
+      const lifeRatio = a.life / a.maxLife;
+      const envelope = Math.sin(lifeRatio * Math.PI);
+      const pulse = 0.88 + 0.12 * Math.sin(a.life * 0.08 + a.pulseOffset);
+      a.power = Math.pow(envelope, 0.7) * pulse;
+
+      if (a.life >= a.maxLife) {
+        anomalies.splice(i, 1);
+      }
+    }
+
+    drawDistortedBackground();
+
+    smoothMouse.x += (mouse.x - smoothMouse.x) * SMOOTHING;
+    smoothMouse.y += (mouse.y - smoothMouse.y) * SMOOTHING;
+
+    const targetPower = mouse.active ? 1 : 0;
+    currentPower += (targetPower - currentPower) * 0.08;
+
+    for (let i = trail.length - 1; i >= 0; i--) {
+      trail[i].power *= TRAIL_DECAY;
+      trail[i].age += 1;
+      if (trail[i].power < 0.015) {
+        trail.splice(i, 1);
+      }
+    }
+
+    if (currentPower > 0.02) {
+      const last = trail[trail.length - 1];
+      if (!last || Math.hypot(smoothMouse.x - last.x, smoothMouse.y - last.y) > 2) {
+        trail.push({
+          x: smoothMouse.x,
+          y: smoothMouse.y,
+          power: currentPower,
+          age: 0
+        });
+        if (trail.length > TRAIL_LENGTH) {
+          trail.shift();
+        }
+      }
+    }
+
+    scrollOffset = (scrollOffset + SCROLL_SPEED) % LINE_GAP;
+
+    ctx.strokeStyle = `rgba(0, 0, 0, ${LINE_OPACITY})`;
+    ctx.lineWidth = LINE_THICKNESS;
+    ctx.lineJoin = 'round';
+
+    const stepX = 3;
+    const sigma = REPEL_RADIUS * 0.45;
+    const maxInfluence = REPEL_RADIUS * 1.5;
+
+    for (let baseY = scrollOffset - LINE_GAP * 8; baseY < height + LINE_GAP * 8; baseY += LINE_GAP) {
+      ctx.beginPath();
+      let affected = false;
+
+      const activeNodes = [];
+      for (let i = 0; i < trail.length; i++) {
+        const dy = baseY - trail[i].y;
+        if (Math.abs(dy) <= maxInfluence) {
+          affected = true;
+          const verticalPush = (dy / sigma) * Math.exp(-(dy * dy) / (2 * sigma * sigma));
+          const ageScale = (i + 1) / trail.length;
+          const vibrationPhase = Math.sin(trail[i].age * VIBRATION_FREQ + baseY * 0.2);
+          const vibrationFactor = trail[i].age > 3 
+            ? 1 + vibrationPhase * VIBRATION_AMP * (1 - ageScale) 
+            : 1;
+
+          activeNodes.push({
+            x: trail[i].x,
+            push: verticalPush * trail[i].power * (0.35 + 0.65 * ageScale) * vibrationFactor,
+            sigma: sigma * (0.65 + 0.35 * ageScale),
+            maxInf: maxInfluence
+          });
+        }
+      }
+
+      const activeAnomalies = [];
+      for (let i = 0; i < anomalies.length; i++) {
+        const a = anomalies[i];
+        const dy = baseY - a.y;
+        if (Math.abs(dy) <= a.radius * 1.2) {
+          affected = true;
+          const aSigma = a.radius * 0.42;
+          const verticalPush = a.type * (dy / aSigma) * Math.exp(-(dy * dy) / (2 * aSigma * aSigma));
+          activeAnomalies.push({
+            x: a.x,
+            push: verticalPush * a.power * a.strength * 1.6,
+            sigma: aSigma,
+            maxInf: a.radius * 1.2
+          });
+        }
+      }
+
+      if (!affected) {
+        ctx.moveTo(0, baseY);
+        ctx.lineTo(width, baseY);
+      } else {
+        for (let x = 0; x <= width + stepX; x += stepX) {
+          let mouseOffset = 0;
+          for (let j = 0; j < activeNodes.length; j++) {
+            const node = activeNodes[j];
+            const dx = x - node.x;
+            if (Math.abs(dx) <= node.maxInf) {
+              const bell = Math.exp(-(dx * dx) / (2 * node.sigma * node.sigma));
+              mouseOffset += node.push * bell;
+            }
+          }
+          const clampedMouseOffset = Math.tanh(mouseOffset * 0.65) * REPEL_STRENGTH * 1.4;
+
+          let anomalyOffset = 0;
+          for (let j = 0; j < activeAnomalies.length; j++) {
+            const an = activeAnomalies[j];
+            const dx = x - an.x;
+            if (Math.abs(dx) <= an.maxInf) {
+              const bell = Math.exp(-(dx * dx) / (2 * an.sigma * an.sigma));
+              anomalyOffset += an.push * bell;
+            }
+          }
+
+          const finalY = baseY + clampedMouseOffset + anomalyOffset;
+
+          if (x === 0) {
+            ctx.moveTo(x, finalY);
+          } else {
+            ctx.lineTo(x, finalY);
+          }
+        }
+      }
+      ctx.stroke();
+    }
+
+    requestAnimationFrame(draw);
+  }
+
+  draw();
+</script>
+</body>
+</html>

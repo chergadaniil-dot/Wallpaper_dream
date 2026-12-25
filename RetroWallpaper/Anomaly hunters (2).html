@@ -1,0 +1,992 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<style>
+  * {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+  }
+  body {
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    background: #000;
+  }
+  canvas {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+
+<script>
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d');
+
+  // --- НАСТРОЙКИ ПОЛОС И МЫШИ ---
+  const BG_IMAGE_SRC = 'bg.jpg';
+  const LINE_GAP = 6;
+  const LINE_THICKNESS = 2.5;
+  const LINE_OPACITY = 0.25;
+  const SCROLL_SPEED = 0.25;
+  
+  const REPEL_RADIUS = 38;
+  const REPEL_STRENGTH = 10;
+  const SMOOTHING = 0.12;
+  const TRAIL_LENGTH = 45;
+  const TRAIL_DECAY = 0.955;
+  const VIBRATION_AMP = 0.45;
+  const VIBRATION_FREQ = 0.45;
+
+  // --- НАСТРОЙКИ АНОМАЛИЙ ---
+  const MAX_ANOMALIES = 2;
+  const SPAWN_MIN_SEC = 4;
+  const SPAWN_MAX_SEC = 9;
+  const MIN_RADIUS_PX = 60;
+  const MAX_RADIUS_PX = 195;
+  const MAX_SCREEN_RATIO = 0.23;
+  const ANOMALY_STRENGTH = 34;
+  const SPHERE_SOUND_VOLUME = 0.04;
+  // --------------------------
+
+  let width, height;
+  let scrollOffset = 0;
+  let bgLoaded = false;
+
+  const bgImg = new Image();
+  bgImg.src = BG_IMAGE_SRC;
+  bgImg.onload = () => { bgLoaded = true; };
+
+  let mouse = { x: -1000, y: -1000, active: false };
+  let smoothMouse = { x: -1000, y: -1000 };
+  let currentPower = 0;
+  let trail = [];
+
+  let anomalies = [];
+  let glitches = [];
+  let nextSpawnTimer = 110;
+  let nextGlitchTimer = 600;
+
+  let audioCtx = null;
+  function initAudio() {
+    if (!audioCtx) {
+      const AudioContext = window.AudioContext || window.webkitAudioContext;
+      if (AudioContext) audioCtx = new AudioContext();
+    }
+    if (audioCtx && audioCtx.state === 'suspended') {
+      audioCtx.resume();
+    }
+  }
+  window.addEventListener('mousemove', initAudio, { once: true });
+  window.addEventListener('mousedown', initAudio, { once: true });
+
+  function playSphereSound(durationSec) {
+    try {
+      initAudio();
+      if (!audioCtx || audioCtx.state !== 'running') return;
+
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      const filter = audioCtx.createBiquadFilter();
+
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(52, now);
+      osc.frequency.linearRampToValueAtTime(44, now + durationSec);
+
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(110, now);
+
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.linearRampToValueAtTime(SPHERE_SOUND_VOLUME, now + durationSec * 0.25);
+      gain.gain.linearRampToValueAtTime(SPHERE_SOUND_VOLUME * 0.7, now + durationSec * 0.75);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + durationSec);
+
+      osc.connect(filter);
+      filter.connect(gain);
+      gain.connect(audioCtx.destination);
+
+      osc.start(now);
+      osc.stop(now + durationSec);
+    } catch (e) {}
+  }
+
+  function playSparkTick() {
+    try {
+      if (!audioCtx || audioCtx.state !== 'running') return;
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(160 + Math.random() * 140, now);
+      osc.frequency.exponentialRampToValueAtTime(40, now + 0.06);
+
+      gain.gain.setValueAtTime(SPHERE_SOUND_VOLUME * 0.6, now);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.06);
+
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + 0.06);
+    } catch (e) {}
+  }
+
+  function resize() {
+    width = canvas.width = window.innerWidth;
+    height = canvas.height = window.innerHeight;
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  window.addEventListener('mousemove', (e) => {
+    if (!mouse.active) {
+      smoothMouse.x = e.clientX;
+      smoothMouse.y = e.clientY;
+    }
+    mouse.x = e.clientX;
+    mouse.y = e.clientY;
+    mouse.active = true;
+  });
+
+  window.addEventListener('mouseout', () => {
+    mouse.active = false;
+  });
+
+  function spawnGlitch() {
+    const bandCount = 1 + Math.floor(Math.random() * 3);
+    const bands = [];
+    for (let i = 0; i < bandCount; i++) {
+      bands.push({
+        y: Math.random() * height,
+        h: 4 + Math.random() * 18,
+        shiftX: (Math.random() < 0.5 ? -1 : 1) * (12 + Math.random() * 35),
+        colorTint: Math.random() < 0.5 ? 'rgba(255, 40, 40, 0.18)' : 'rgba(40, 220, 255, 0.16)'
+      });
+    }
+    glitches.push({
+      bands: bands,
+      life: 0,
+      maxLife: 7 + Math.floor(Math.random() * 9)
+    });
+  }
+
+  function getAmoebaRadius(a, angle) {
+    const t = a.life * 0.035;
+    const w1 = Math.sin(angle * 3 + t + a.wobble1) * 0.14;
+    const w2 = Math.cos(angle * 4 - t * 1.3 + a.wobble2) * 0.09;
+    const w3 = Math.sin(angle * 2 + t * 0.7) * 0.08;
+    return a.radius * (1 + w1 + w2 + w3);
+  }
+
+  function traceAmoebaPath(ctx, a, scale = 1) {
+    const steps = 64;
+    ctx.beginPath();
+    for (let s = 0; s <= steps; s++) {
+      const ang = (s / steps) * Math.PI * 2;
+      const r = getAmoebaRadius(a, ang) * scale;
+      const px = a.x + Math.cos(ang) * r;
+      const py = a.y + Math.sin(ang) * r;
+      if (s === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+  }
+
+  function getConstrainedRadius(kind) {
+    const screenCap = Math.min(width, height) * MAX_SCREEN_RATIO;
+    const hardMax = Math.max(MIN_RADIUS_PX + 20, Math.min(MAX_RADIUS_PX, screenCap));
+    const span = hardMax - MIN_RADIUS_PX;
+
+    const sizeTier = Math.random();
+    let ratio;
+    if (sizeTier < 0.30) {
+      ratio = Math.random() * 0.32;
+    } else if (sizeTier < 0.75) {
+      ratio = 0.32 + Math.random() * 0.38;
+    } else {
+      ratio = 0.70 + Math.random() * 0.30;
+    }
+
+    const baseR = MIN_RADIUS_PX + span * ratio;
+    return kind === 'sphere' ? Math.max(75, baseR) : baseR;
+  }
+
+  function spawnAnomaly() {
+    const rand = Math.random();
+    let kind = 'gravity';
+    if (rand < 0.34) kind = 'redStar';
+    else if (rand < 0.66) kind = 'sphere';
+
+    const isMoving = kind === 'sphere' ? (Math.random() < 0.45) : (Math.random() < 0.55);
+    let bgPull = Math.random() < 0.5 ? -1 : 1;
+    let linePush = bgPull;
+
+    if (kind === 'redStar') {
+      bgPull = -1;
+      linePush = 1;
+    } else if (kind === 'sphere') {
+      bgPull = 0.25;
+      linePush = 1;
+    }
+
+    const radius = getConstrainedRadius(kind);
+    const maxLife = 260 + Math.floor(Math.random() * 180);
+    const angle = Math.random() * Math.PI * 2;
+    const speed = isMoving ? (0.3 + Math.random() * 0.6) : 0;
+
+    const nodes = [];
+    if (kind === 'sphere') {
+      playSphereSound(maxLife / 60);
+      const nodeCount = Math.max(5, Math.round(radius / 18));
+      for (let n = 0; n < nodeCount; n++) {
+        const a = (n / nodeCount) * Math.PI * 2 + Math.random() * 0.5;
+        const dist = 12 + Math.random() * (radius * 0.55);
+        nodes.push({
+          angle: a,
+          dist: dist,
+          va: (Math.random() - 0.5) * 0.025,
+          vd: (Math.random() - 0.5) * 0.35,
+          size: 1.8 + Math.random() * 1.8,
+          fieldRadius: Math.min(34, radius * 0.24) + Math.random() * 10,
+          x: 0,
+          y: 0
+        });
+      }
+    }
+
+    // Генерация точной копии красной аномалии: плотные пучки лучей + спутанный клубок в центре
+    const rays = [];
+    const coreLoops = [];
+    if (kind === 'redStar') {
+      // 1. Длинные полупрозрачные световые пучки (как на 2-м видео)
+      const beamCount = 36;
+      for (let r = 0; r < beamCount; r++) {
+        const baseAngle = (r / beamCount) * Math.PI * 2 + (Math.random() - 0.5) * 0.22;
+        const isMainBeam = Math.random() < 0.35;
+        const len = radius * (isMainBeam ? (1.15 + Math.random() * 0.55) : (0.7 + Math.random() * 0.55));
+        rays.push({
+          angle: baseAngle,
+          len: len,
+          spread: isMainBeam ? (0.045 + Math.random() * 0.045) : (0.018 + Math.random() * 0.025),
+          alpha: isMainBeam ? (0.28 + Math.random() * 0.22) : (0.12 + Math.random() * 0.16),
+          phase: Math.random() * Math.PI * 2,
+          curve: (Math.random() - 0.5) * 0.25,
+          surgeSpeed: 0.04 + Math.random() * 0.05,
+          surgePhase: Math.random() * Math.PI * 2,
+          activeSurge: 0,
+          points: []
+        });
+      }
+
+      // 2. Спутанные энергетические петли в самом центре ядра
+      const loopCount = 14;
+      for (let l = 0; l < loopCount; l++) {
+        coreLoops.push({
+          a1: Math.random() * Math.PI * 2,
+          a2: Math.random() * Math.PI * 2,
+          r1: radius * (0.12 + Math.random() * 0.24),
+          r2: radius * (0.15 + Math.random() * 0.26),
+          speed: (Math.random() < 0.5 ? -1 : 1) * (0.03 + Math.random() * 0.04),
+          phase: Math.random() * Math.PI * 2,
+          width: 1.0 + Math.random() * 1.4
+        });
+      }
+    }
+
+    const safeMargin = Math.min(width, height) * 0.12 + radius;
+    const spawnX = Math.max(safeMargin, Math.min(width - safeMargin, radius + Math.random() * (width - radius * 2)));
+    const spawnY = Math.max(safeMargin, Math.min(height - safeMargin, radius + Math.random() * (height - radius * 2)));
+
+    anomalies.push({
+      kind: kind,
+      x: spawnX,
+      y: spawnY,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      radius: radius,
+      bgPull: bgPull,
+      linePush: linePush,
+      strength: ANOMALY_STRENGTH * (0.75 + (radius / MAX_RADIUS_PX) * 0.45),
+      life: 0,
+      maxLife: maxLife,
+      power: 0,
+      pulseOffset: Math.random() * Math.PI * 2,
+      wobble1: Math.random() * Math.PI * 2,
+      wobble2: Math.random() * Math.PI * 2,
+      nodes: nodes,
+      rays: rays,
+      coreLoops: coreLoops,
+      surges: []
+    });
+  }
+
+  function drawDistortedBackground() {
+    if (!bgLoaded) return;
+
+    const imgRatio = bgImg.width / bgImg.height;
+    const winRatio = width / height;
+    let drawW, drawH, offsetX, offsetY;
+
+    if (winRatio > imgRatio) {
+      drawW = width;
+      drawH = width / imgRatio;
+      offsetX = 0;
+      offsetY = (height - drawH) / 2;
+    } else {
+      drawH = height;
+      drawW = height * imgRatio;
+      offsetX = (width - drawW) / 2;
+      offsetY = 0;
+    }
+
+    ctx.drawImage(bgImg, offsetX, offsetY, drawW, drawH);
+
+    for (let i = 0; i < anomalies.length; i++) {
+      const a = anomalies[i];
+      if (a.power <= 0.01) continue;
+
+      if (a.kind === 'sphere') {
+        for (let s = 0; s < a.surges.length; s++) {
+          const sg = a.surges[s];
+          const sgEnv = Math.sin((sg.life / sg.maxLife) * Math.PI);
+          if (sgEnv <= 0.02) continue;
+
+          const curReach = sg.reach * (0.3 + 0.7 * sgEnv);
+          const steps = 7;
+          for (let st = 1; st <= steps; st++) {
+            const t = st / steps;
+            const px = a.x + Math.cos(sg.angle) * (a.radius * 0.6 + curReach * t);
+            const py = a.y + Math.sin(sg.angle) * (a.radius * 0.6 + curReach * t);
+            const spotR = sg.width * (1 - t * 0.45);
+            const zoom = 1 + sg.dir * 0.28 * sgEnv * (1 - t * 0.4) * a.power;
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(px, py, spotR, 0, Math.PI * 2);
+            ctx.clip();
+
+            ctx.translate(px, py);
+            ctx.scale(zoom, zoom);
+            ctx.translate(-px, -py);
+            ctx.drawImage(bgImg, offsetX, offsetY, drawW, drawH);
+            ctx.restore();
+          }
+        }
+
+        ctx.save();
+        traceAmoebaPath(ctx, a, 1.15);
+        ctx.clip();
+
+        // Волновая концентрическая рябь фона внутри «амёбы»
+        const rings = 14;
+        for (let r = rings; r >= 1; r--) {
+          const t = r / rings;
+          const falloff = Math.cos(t * (Math.PI / 2));
+          const waveRipple = Math.sin(t * 18 - a.life * 0.16) * 0.045;
+          const zoom = 1 + ((0.09 * falloff + waveRipple) * a.power);
+
+          ctx.save();
+          traceAmoebaPath(ctx, a, t * 1.15);
+          ctx.clip();
+
+          ctx.translate(a.x, a.y);
+          ctx.scale(zoom, zoom);
+          ctx.translate(-a.x, -a.y);
+          ctx.drawImage(bgImg, offsetX, offsetY, drawW, drawH);
+          ctx.restore();
+        }
+
+        for (let n = 0; n < a.nodes.length; n++) {
+          const nd = a.nodes[n];
+          nd.angle += nd.va;
+          nd.dist += nd.vd;
+          const localMaxR = getAmoebaRadius(a, nd.angle) * 0.72;
+          if (nd.dist > localMaxR || nd.dist < 10) nd.vd *= -1;
+          nd.x = a.x + Math.cos(nd.angle) * nd.dist;
+          nd.y = a.y + Math.sin(nd.angle) * nd.dist;
+
+          const nodeRings = 6;
+          for (let nr = nodeRings; nr >= 1; nr--) {
+            const nt = nr / nodeRings;
+            const nRadius = nd.fieldRadius * nt;
+            const nFalloff = Math.cos(nt * (Math.PI / 2));
+            const nZoom = 1 - (0.34 * nFalloff * a.power);
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.arc(nd.x, nd.y, nRadius, 0, Math.PI * 2);
+            ctx.clip();
+
+            ctx.translate(nd.x, nd.y);
+            ctx.scale(nZoom, nZoom);
+            ctx.translate(-nd.x, -nd.y);
+            ctx.drawImage(bgImg, offsetX, offsetY, drawW, drawH);
+            ctx.restore();
+          }
+
+          const nodeHole = ctx.createRadialGradient(nd.x, nd.y, 1, nd.x, nd.y, nd.fieldRadius);
+          nodeHole.addColorStop(0, `rgba(0, 15, 20, ${0.26 * a.power})`);
+          nodeHole.addColorStop(1, 'rgba(0, 0, 0, 0)');
+          ctx.fillStyle = nodeHole;
+          ctx.beginPath();
+          ctx.arc(nd.x, nd.y, nd.fieldRadius, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        const shellGrad = ctx.createRadialGradient(a.x, a.y, a.radius * 0.65, a.x, a.y, a.radius * 1.15);
+        shellGrad.addColorStop(0, 'rgba(0, 210, 230, 0)');
+        shellGrad.addColorStop(0.88, `rgba(40, 220, 235, ${0.015 * a.power})`);
+        shellGrad.addColorStop(1, `rgba(140, 245, 255, ${0.032 * a.power})`);
+        ctx.fillStyle = shellGrad;
+        ctx.fillRect(a.x - a.radius * 1.3, a.y - a.radius * 1.3, a.radius * 2.6, a.radius * 2.6);
+
+        ctx.globalCompositeOperation = 'screen';
+        for (let p1 = 0; p1 < a.nodes.length; p1++) {
+          for (let p2 = p1 + 1; p2 < a.nodes.length; p2++) {
+            const d = Math.hypot(a.nodes[p1].x - a.nodes[p2].x, a.nodes[p1].y - a.nodes[p2].y);
+            if (d < a.radius * 0.85) {
+              const alpha = (1 - d / (a.radius * 0.85)) * 0.48 * a.power;
+              ctx.strokeStyle = `rgba(70, 240, 230, ${alpha})`;
+              ctx.lineWidth = 1.0;
+              ctx.beginPath();
+              ctx.moveTo(a.nodes[p1].x, a.nodes[p1].y);
+              const midX = (a.nodes[p1].x + a.nodes[p2].x) / 2 + (Math.random() - 0.5) * 7;
+              const midY = (a.nodes[p1].y + a.nodes[p2].y) / 2 + (Math.random() - 0.5) * 7;
+              ctx.lineTo(midX, midY);
+              ctx.lineTo(a.nodes[p2].x, a.nodes[p2].y);
+              ctx.stroke();
+            }
+          }
+          ctx.fillStyle = `rgba(180, 255, 250, ${0.78 * a.power})`;
+          ctx.beginPath();
+          ctx.arc(a.nodes[p1].x, a.nodes[p1].y, a.nodes[p1].size, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.globalCompositeOperation = 'source-over';
+        ctx.restore();
+        continue;
+      }
+
+      if (a.kind === 'redStar') {
+        // 1. Вычисляем точки вдоль лучей для протяжённых искажений фона и линий
+        for (let r = 0; r < a.rays.length; r++) {
+          const ray = a.rays[r];
+          const flicker = 0.78 + 0.22 * Math.sin(a.life * 0.1 + ray.phase);
+          const rawSurge = Math.sin(a.life * ray.surgeSpeed + ray.surgePhase);
+          const surge = rawSurge > 0.35 ? ((rawSurge - 0.35) / 0.65) : 0;
+          ray.activeSurge = surge;
+
+          const curLen = ray.len * (flicker + surge * 0.45) * a.power;
+          const sway = Math.sin(a.life * 0.035 + ray.phase) * 0.05;
+          const curAngle = ray.angle + sway;
+
+          const segments = 5;
+          const pts = [];
+          for (let s = 1; s <= segments; s++) {
+            const t = s / segments;
+            const bendAngle = curAngle + ray.curve * t * t;
+            pts.push({
+              x: a.x + Math.cos(bendAngle) * (curLen * t),
+              y: a.y + Math.sin(bendAngle) * (curLen * t)
+            });
+          }
+          ray.points = pts;
+
+          // Искажение картинки вдоль основных пучков лучей
+          if (r % 2 === 0) {
+            for (let s = 1; s < pts.length; s++) {
+              const t = (s + 1) / segments;
+              const spotR = (15 + surge * 18) * (1 - t * 0.3);
+              const zoom = 1 - (0.2 + surge * 0.22) * (1 - t * 0.3) * a.power;
+
+              ctx.save();
+              ctx.beginPath();
+              ctx.arc(pts[s].x, pts[s].y, spotR, 0, Math.PI * 2);
+              ctx.clip();
+
+              ctx.translate(pts[s].x, pts[s].y);
+              ctx.scale(zoom, zoom);
+              ctx.translate(-pts[s].x, -pts[s].y);
+              ctx.drawImage(bgImg, offsetX, offsetY, drawW, drawH);
+              ctx.restore();
+            }
+          }
+        }
+
+        // 2. Центральное втягивание + концентрическая волновая рябь фона
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(a.x, a.y, a.radius * 1.25, 0, Math.PI * 2);
+        ctx.clip();
+
+        const rings = 18;
+        for (let r = rings; r >= 1; r--) {
+          const t = r / rings;
+          const ringRadius = a.radius * 1.25 * t;
+          const falloff = Math.cos(t * (Math.PI / 2));
+          const waveRipple = Math.sin(t * 20 - a.life * 0.18) * 0.065;
+          const zoom = 1 + ((-0.46 * falloff + waveRipple) * a.power);
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.arc(a.x, a.y, ringRadius, 0, Math.PI * 2);
+          ctx.clip();
+
+          ctx.translate(a.x, a.y);
+          ctx.scale(zoom, zoom);
+          ctx.translate(-a.x, -a.y);
+          ctx.drawImage(bgImg, offsetX, offsetY, drawW, drawH);
+          ctx.restore();
+        }
+        ctx.restore();
+
+        // 3. Отрисовка длинных полупрозрачных красных пучков и спутанного ядра
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+
+        // Мягкий глубокий красный ореол
+        const auraGrad = ctx.createRadialGradient(a.x, a.y, 2, a.x, a.y, a.radius * 1.2);
+        auraGrad.addColorStop(0, `rgba(255, 15, 15, ${0.75 * a.power})`);
+        auraGrad.addColorStop(0.25, `rgba(170, 0, 5, ${0.42 * a.power})`);
+        auraGrad.addColorStop(0.6, `rgba(80, 0, 0, ${0.18 * a.power})`);
+        auraGrad.addColorStop(1, 'rgba(20, 0, 0, 0)');
+        ctx.fillStyle = auraGrad;
+        ctx.beginPath();
+        ctx.arc(a.x, a.y, a.radius * 1.2, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Длинные полупрозрачные световые лучи-конусы
+        for (let r = 0; r < a.rays.length; r++) {
+          const ray = a.rays[r];
+          const flicker = 0.78 + 0.22 * Math.sin(a.life * 0.1 + ray.phase);
+          const curLen = ray.len * (flicker + ray.activeSurge * 0.45) * a.power;
+          const sway = Math.sin(a.life * 0.035 + ray.phase) * 0.05;
+          const baseAng = ray.angle + sway;
+          const tipAng = baseAng + ray.curve;
+
+          const endX = a.x + Math.cos(tipAng) * curLen;
+          const endY = a.y + Math.sin(tipAng) * curLen;
+          const halfSpread = curLen * ray.spread;
+          const perpX = -Math.sin(tipAng) * halfSpread;
+          const perpY = Math.cos(tipAng) * halfSpread;
+
+          const beamGrad = ctx.createLinearGradient(a.x, a.y, endX, endY);
+          const aBoost = ray.alpha * (1 + ray.activeSurge * 0.5) * a.power;
+          beamGrad.addColorStop(0, `rgba(255, 25, 25, ${Math.min(0.85, aBoost * 1.6)})`);
+          beamGrad.addColorStop(0.45, `rgba(210, 0, 10, ${aBoost})`);
+          beamGrad.addColorStop(1, 'rgba(90, 0, 0, 0)');
+
+          ctx.fillStyle = beamGrad;
+          ctx.beginPath();
+          ctx.moveTo(a.x, a.y);
+          ctx.lineTo(endX + perpX, endY + perpY);
+          ctx.lineTo(endX - perpX, endY - perpY);
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        // Спутанный пульсирующий клубок ярких красных нитей в центре
+        const corePulse = 0.8 + 0.25 * Math.sin(a.life * 0.15);
+        for (let l = 0; l < a.coreLoops.length; l++) {
+          const lp = a.coreLoops[l];
+          const t = a.life * lp.speed + lp.phase;
+          const p1x = a.x + Math.cos(lp.a1 + t) * lp.r1 * corePulse * a.power;
+          const p1y = a.y + Math.sin(lp.a1 + t) * lp.r1 * corePulse * a.power;
+          const p2x = a.x + Math.cos(lp.a2 - t * 1.2) * lp.r2 * corePulse * a.power;
+          const p2y = a.y + Math.sin(lp.a2 - t * 1.2) * lp.r2 * corePulse * a.power;
+          const ctrlX = a.x + Math.cos(t * 1.7) * (lp.r1 * 0.85) * a.power;
+          const ctrlY = a.y + Math.sin(t * 1.7) * (lp.r2 * 0.85) * a.power;
+
+          ctx.strokeStyle = `rgba(255, 45, 45, ${0.65 * a.power})`;
+          ctx.lineWidth = lp.width;
+          ctx.beginPath();
+          ctx.moveTo(p1x, p1y);
+          ctx.quadraticCurveTo(ctrlX, ctrlY, p2x, p2y);
+          ctx.stroke();
+        }
+
+        // Яркая горячая точка в самом сердце ядра
+        const hotSpot = ctx.createRadialGradient(a.x, a.y, 0.5, a.x, a.y, a.radius * 0.16);
+        hotSpot.addColorStop(0, `rgba(255, 190, 190, ${0.95 * a.power})`);
+        hotSpot.addColorStop(0.4, `rgba(255, 25, 25, ${0.8 * a.power})`);
+        hotSpot.addColorStop(1, 'rgba(255, 0, 0, 0)');
+        ctx.fillStyle = hotSpot;
+        ctx.beginPath();
+        ctx.arc(a.x, a.y, a.radius * 0.16, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.restore();
+        continue;
+      }
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(a.x, a.y, a.radius, 0, Math.PI * 2);
+      ctx.clip();
+
+      const rings = 12;
+      for (let r = rings; r >= 1; r--) {
+        const t = r / rings;
+        const ringRadius = a.radius * t;
+        const falloff = Math.cos(t * (Math.PI / 2));
+        const zoom = 1 + (a.bgPull * 0.36 * falloff * a.power);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(a.x, a.y, ringRadius, 0, Math.PI * 2);
+        ctx.clip();
+
+        ctx.translate(a.x, a.y);
+        ctx.scale(zoom, zoom);
+        ctx.translate(-a.x, -a.y);
+
+        ctx.drawImage(bgImg, offsetX, offsetY, drawW, drawH);
+        ctx.restore();
+      }
+
+      const grad = ctx.createRadialGradient(a.x, a.y, a.radius * 0.1, a.x, a.y, a.radius);
+      if (a.bgPull < 0) {
+        grad.addColorStop(0, `rgba(0, 0, 0, ${0.26 * a.power})`);
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      } else {
+        grad.addColorStop(0, `rgba(180, 220, 255, ${0.07 * a.power})`);
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      }
+      ctx.fillStyle = grad;
+      ctx.fillRect(a.x - a.radius, a.y - a.radius, a.radius * 2, a.radius * 2);
+      ctx.restore();
+    }
+
+    for (let g = 0; g < glitches.length; g++) {
+      const gl = glitches[g];
+      for (let b = 0; b < gl.bands.length; b++) {
+        const band = gl.bands[b];
+        const jitterX = band.shiftX * (0.6 + Math.random() * 0.6);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(0, band.y, width, band.h);
+        ctx.clip();
+
+        ctx.drawImage(bgImg, offsetX + jitterX, offsetY, drawW, drawH);
+        ctx.fillStyle = band.colorTint;
+        ctx.fillRect(0, band.y, width, band.h);
+        ctx.restore();
+      }
+    }
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, width, height);
+
+    nextGlitchTimer--;
+    if (nextGlitchTimer <= 0) {
+      spawnGlitch();
+      nextGlitchTimer = Math.floor((14 + Math.random() * 14) * 60);
+    }
+
+    for (let i = glitches.length - 1; i >= 0; i--) {
+      glitches[i].life++;
+      if (glitches[i].life >= glitches[i].maxLife) {
+        glitches.splice(i, 1);
+      }
+    }
+
+    nextSpawnTimer--;
+    if (nextSpawnTimer <= 0 && anomalies.length < MAX_ANOMALIES) {
+      spawnAnomaly();
+      const delaySec = SPAWN_MIN_SEC + Math.random() * (SPAWN_MAX_SEC - SPAWN_MIN_SEC);
+      nextSpawnTimer = Math.floor(delaySec * 60);
+    }
+
+    for (let i = anomalies.length - 1; i >= 0; i--) {
+      const a = anomalies[i];
+      a.life++;
+      a.x += a.vx;
+      a.y += a.vy;
+
+      const boundR = a.radius * 1.15;
+      if (a.x < boundR) { a.x = boundR; a.vx *= -1; }
+      if (a.x > width - boundR) { a.x = width - boundR; a.vx *= -1; }
+      if (a.y < boundR) { a.y = boundR; a.vy *= -1; }
+      if (a.y > height - boundR) { a.y = height - boundR; a.vy *= -1; }
+
+      const lifeRatio = a.life / a.maxLife;
+      const envelope = Math.sin(lifeRatio * Math.PI);
+      const pulse = 0.88 + 0.12 * Math.sin(a.life * 0.08 + a.pulseOffset);
+      a.power = Math.pow(envelope, 0.7) * pulse;
+
+      if (a.kind === 'sphere') {
+        if (a.power > 0.3 && a.surges.length < 3 && Math.random() < 0.025) {
+          const maxReach = Math.min(width, height) * 0.24;
+          a.surges.push({
+            angle: Math.random() * Math.PI * 2,
+            reach: a.radius * 0.7 + Math.random() * maxReach,
+            width: 22 + Math.random() * 18,
+            dir: Math.random() < 0.5 ? -1 : 1,
+            life: 0,
+            maxLife: 55 + Math.floor(Math.random() * 55)
+          });
+        }
+        for (let s = a.surges.length - 1; s >= 0; s--) {
+          a.surges[s].life++;
+          if (a.surges[s].life >= a.surges[s].maxLife) {
+            a.surges.splice(s, 1);
+          }
+        }
+        if (a.power > 0.4 && Math.random() < 0.03) {
+          playSparkTick();
+        }
+      }
+
+      if (a.life >= a.maxLife) {
+        anomalies.splice(i, 1);
+      }
+    }
+
+    drawDistortedBackground();
+
+    smoothMouse.x += (mouse.x - smoothMouse.x) * SMOOTHING;
+    smoothMouse.y += (mouse.y - smoothMouse.y) * SMOOTHING;
+
+    const targetPower = mouse.active ? 1 : 0;
+    currentPower += (targetPower - currentPower) * 0.08;
+
+    for (let i = trail.length - 1; i >= 0; i--) {
+      trail[i].power *= TRAIL_DECAY;
+      trail[i].age += 1;
+      if (trail[i].power < 0.015) {
+        trail.splice(i, 1);
+      }
+    }
+
+    if (currentPower > 0.02) {
+      const last = trail[trail.length - 1];
+      if (!last || Math.hypot(smoothMouse.x - last.x, smoothMouse.y - last.y) > 2) {
+        trail.push({
+          x: smoothMouse.x,
+          y: smoothMouse.y,
+          power: currentPower,
+          age: 0
+        });
+        if (trail.length > TRAIL_LENGTH) {
+          trail.shift();
+        }
+      }
+    }
+
+    scrollOffset = (scrollOffset + SCROLL_SPEED) % LINE_GAP;
+
+    ctx.strokeStyle = `rgba(0, 0, 0, ${LINE_OPACITY})`;
+    ctx.lineWidth = LINE_THICKNESS;
+    ctx.lineJoin = 'round';
+
+    const stepX = 3;
+    const sigma = REPEL_RADIUS * 0.45;
+    const maxInfluence = REPEL_RADIUS * 1.5;
+
+    for (let baseY = scrollOffset - LINE_GAP * 8; baseY < height + LINE_GAP * 8; baseY += LINE_GAP) {
+      ctx.beginPath();
+      let affected = false;
+
+      let glitchShiftX = 0;
+      for (let g = 0; g < glitches.length; g++) {
+        for (let b = 0; b < glitches[g].bands.length; b++) {
+          const band = glitches[g].bands[b];
+          if (baseY >= band.y && baseY <= band.y + band.h) {
+            glitchShiftX += band.shiftX;
+          }
+        }
+      }
+
+      const activeNodes = new Array();
+      for (let i = 0; i < trail.length; i++) {
+        const dy = baseY - trail[i].y;
+        if (Math.abs(dy) <= maxInfluence) {
+          affected = true;
+          const verticalPush = (dy / sigma) * Math.exp(-(dy * dy) / (2 * sigma * sigma));
+          const ageScale = (i + 1) / trail.length;
+          const vibrationPhase = Math.sin(trail[i].age * VIBRATION_FREQ + baseY * 0.2);
+          const vibrationFactor = trail[i].age > 3 
+            ? 1 + vibrationPhase * VIBRATION_AMP * (1 - ageScale) 
+            : 1;
+
+          activeNodes.push({
+            x: trail[i].x,
+            push: verticalPush * trail[i].power * (0.35 + 0.65 * ageScale) * vibrationFactor,
+            sigma: sigma * (0.65 + 0.35 * ageScale),
+            maxInf: maxInfluence
+          });
+        }
+      }
+
+      const activeAnomalies = new Array();
+      const activeLocalDistortions = new Array();
+
+      for (let i = 0; i < anomalies.length; i++) {
+        const a = anomalies[i];
+        const dy = baseY - a.y;
+        const maxR = a.radius * 2.4;
+
+        if (Math.abs(dy) <= maxR) {
+          affected = true;
+          activeAnomalies.push(a);
+
+          if (a.kind === 'sphere') {
+            for (let n = 0; n < a.nodes.length; n++) {
+              const nd = a.nodes[n];
+              const ndy = baseY - nd.y;
+              if (Math.abs(ndy) <= nd.fieldRadius * 1.3) {
+                const nSigma = nd.fieldRadius * 0.42;
+                const nPush = -1 * (ndy / nSigma) * Math.exp(-(ndy * ndy) / (2 * nSigma * nSigma));
+                activeLocalDistortions.push({
+                  x: nd.x,
+                  push: nPush * a.power * 16,
+                  sigma: nSigma,
+                  maxInf: nd.fieldRadius * 1.3
+                });
+              }
+            }
+
+            for (let s = 0; s < a.surges.length; s++) {
+              const sg = a.surges[s];
+              const sgEnv = Math.sin((sg.life / sg.maxLife) * Math.PI);
+              if (sgEnv <= 0.02) continue;
+
+              const curReach = sg.reach * (0.3 + 0.7 * sgEnv);
+              const steps = 6;
+              for (let st = 1; st <= steps; st++) {
+                const t = st / steps;
+                const sx = a.x + Math.cos(sg.angle) * (a.radius * 0.55 + curReach * t);
+                const sy = a.y + Math.sin(sg.angle) * (a.radius * 0.55 + curReach * t);
+                const sdy = baseY - sy;
+                const sRadius = sg.width * (1.1 - t * 0.4);
+                if (Math.abs(sdy) <= sRadius * 1.4) {
+                  const sSigma = sRadius * 0.48;
+                  const sPush = sg.dir * (sdy / sSigma) * Math.exp(-(sdy * sSigma) / (2 * sSigma * sSigma));
+                  activeLocalDistortions.push({
+                    x: sx,
+                    push: sPush * a.power * sgEnv * 18 * (1 - t * 0.35),
+                    sigma: sSigma,
+                    maxInf: sRadius * 1.4
+                  });
+                }
+              }
+            }
+          }
+
+          if (a.kind === 'redStar') {
+            for (let r = 0; r < a.rays.length; r += 2) {
+              const ray = a.rays[r];
+              const pts = ray.points;
+              const surgeBoost = 0.5 + ray.activeSurge * 1.1;
+              for (let p = 1; p < pts.length; p++) {
+                const pt = pts[p];
+                const pdy = baseY - pt.y;
+                const pRadius = 20 + ray.activeSurge * 18;
+                if (Math.abs(pdy) <= pRadius * 1.35) {
+                  const pSigma = pRadius * 0.46;
+                  const pPush = (pdy / pSigma) * Math.exp(-(pdy * pdy) / (2 * pSigma * pSigma));
+                  activeLocalDistortions.push({
+                    x: pt.x,
+                    push: pPush * a.power * 13 * surgeBoost,
+                    sigma: pSigma,
+                    maxInf: pRadius * 1.35
+                  });
+                }
+              }
+            }
+          }
+        }
+      }
+      if (!affected && glitchShiftX === 0) {
+        ctx.moveTo(0, baseY);
+        ctx.lineTo(width, baseY);
+      } else {
+        for (let x = -40; x <= width + 40; x += stepX) {
+          let mouseOffset = 0;
+          for (let j = 0; j < activeNodes.length; j++) {
+            const node = activeNodes[j];
+            const dx = x - node.x;
+            if (Math.abs(dx) <= node.maxInf) {
+              const bell = Math.exp(-(dx * dx) / (2 * node.sigma * node.sigma));
+              mouseOffset += node.push * bell;
+            }
+          }
+          const clampedMouseOffset = Math.tanh(mouseOffset * 0.65) * REPEL_STRENGTH * 1.4;
+
+          let anomalyOffset = 0;
+          for (let j = 0; j < activeAnomalies.length; j++) {
+            const a = activeAnomalies[j];
+            const dx = x - a.x;
+            const dy = baseY - a.y;
+            const dist = Math.hypot(dx, dy);
+
+            if (a.kind === 'sphere') {
+              const angle = Math.atan2(dy, dx);
+              const dynRadius = getAmoebaRadius(a, angle);
+              if (dist <= dynRadius * 1.5) {
+                const aSigma = dynRadius * 0.52;
+                const vPush = (dy / aSigma) * Math.exp(-(dy * dy) / (2 * aSigma * aSigma));
+                const bell = Math.exp(-(dx * dx) / (2 * aSigma * aSigma));
+                const rippleEnv = Math.exp(-Math.pow(dist / (dynRadius * 1.25), 2));
+                const wave = Math.sin(dist * 0.14 - a.life * 0.16) * 4.5 * rippleEnv * a.power;
+                anomalyOffset += vPush * bell * a.power * a.strength * 1.65 + wave;
+              }
+            } else if (a.kind === 'redStar') {
+              if (dist <= a.radius * 1.65) {
+                const aSigma = a.radius * 0.44;
+                const vPush = a.linePush * (dy / aSigma) * Math.exp(-(dy * dy) / (2 * aSigma * aSigma));
+                const bell = Math.exp(-(dx * dx) / (2 * aSigma * aSigma));
+                const rippleEnv = Math.exp(-Math.pow(dist / (a.radius * 1.35), 2));
+                const wave = Math.sin(dist * 0.16 - a.life * 0.18) * 5.5 * rippleEnv * a.power;
+                anomalyOffset += vPush * bell * a.power * a.strength * 1.6 + wave;
+              }
+            } else {
+              if (Math.abs(dx) <= a.radius * 1.25) {
+                const aSigma = a.radius * 0.42;
+                const vPush = a.linePush * (dy / aSigma) * Math.exp(-(dy * dy) / (2 * aSigma * aSigma));
+                const bell = Math.exp(-(dx * dx) / (2 * aSigma * aSigma));
+                anomalyOffset += vPush * bell * a.power * a.strength * 1.6;
+              }
+            }
+          }
+
+          for (let w = 0; w < activeLocalDistortions.length; w++) {
+            const distObj = activeLocalDistortions[w];
+            const dx = x - distObj.x;
+            if (Math.abs(dx) <= distObj.maxInf) {
+              const bell = Math.exp(-(dx * dx) / (2 * distObj.sigma * distObj.sigma));
+              anomalyOffset += distObj.push * bell;
+            }
+          }
+
+          const finalX = x + glitchShiftX;
+          const finalY = baseY + clampedMouseOffset + anomalyOffset;
+
+          if (x === -40) {
+            ctx.moveTo(finalX, finalY);
+          } else {
+            ctx.lineTo(finalX, finalY);
+          }
+        }
+      }
+      ctx.stroke();
+    }
+
+    requestAnimationFrame(draw);
+  }
+
+  draw();
+</script>
+</body>
+</html>
